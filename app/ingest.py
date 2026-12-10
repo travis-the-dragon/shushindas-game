@@ -33,7 +33,6 @@ def ingest(filename=None, text=None, title=None):
 
     # Insert text (currently not storing entire docs; code commented out)
     # TODO: Check length of `all_text` < 10 MB
-    # TODO: Update instead of always insert? Or check for duplicate `doc_name`?
     rows_to_insert = [
         {u"id": str(uuid.uuid4()), u"doc_name": doc_name, u"text": "".join(all_text)}
     ]
@@ -46,20 +45,20 @@ def ingest(filename=None, text=None, title=None):
     all_chunks = emb_stuff.get_chunks(all_text)
     print(f"   Chunked all text! '{all_chunks[0][:30]}'...")
 
-    # Insert chunks
-    rows_to_insert = []
-    doc_id = str(uuid.uuid4())
-    for chunk_id, chunk in enumerate(all_chunks):
-        embeddings = emb_stuff.get_embeddings(chunk)
-        rows_to_insert.append(
-            {
-                u"id": doc_id + str(chunk_id),
-                u"chunk_id": chunk_id,
-                u"doc_name": doc_name,
-                u"chunk_text": chunk,
-                u"chunk_vector": embeddings
-            }
-        )
+    # Embed all chunks (batched) and upsert them. Chunk ids are derived from the
+    # document name, so re-ingesting a document replaces it instead of duplicating it.
+    embeddings = emb_stuff.get_embeddings_batch(all_chunks)
+    print(f"   Embedded {len(all_chunks)} chunks")
+    rows_to_insert = [
+        {
+            "id": f"{doc_name}::{chunk_id}",
+            "chunk_id": chunk_id,
+            "doc_name": doc_name,
+            "chunk_text": chunk,
+            "chunk_vector": vector,
+        }
+        for chunk_id, (chunk, vector) in enumerate(zip(all_chunks, embeddings))
+    ]
 
     emb_stuff.insert_recs(rows_to_insert)
 

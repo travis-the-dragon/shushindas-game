@@ -3,10 +3,12 @@ import weave
 from weave import Scorer, Dataset
 from weave.scorers import EmbeddingSimilarityScorer
 import json
+import os
 import asyncio
 from openai import OpenAI
 from utils import *
 import argparse
+from pydantic import Field
 
 
 # ---------------------------------------------------------------------------
@@ -283,16 +285,36 @@ class ToolAccuracyScorer(Scorer):
 # Setup
 # ---------------------------------------------------------------------------
 
-WEAVE_PROJECT = "shushindas-game"
-weave_client = weave.init(WEAVE_PROJECT)
+# The app traces with OpenTelemetry (see tracing.py); evaluations still use the
+# Weave SDK because weave.Evaluation / Scorer / Dataset have no OTEL equivalent.
+WEAVE_PROJECT = os.getenv("WEAVE_PROJECT", "shushindas-game")
+weave_client = weave.init(f"{os.environ['WANDB_ENTITY']}/{WEAVE_PROJECT}" if os.getenv("WANDB_ENTITY") else WEAVE_PROJECT)
+
+
+class WeaveShushinda(weave.Model):
+    """weave.Model adapter around the plain ShushindaAgent so Evaluations can version it."""
+
+    name: str = "ShushindaAgent"
+    llm_model_name: str = DEFAULT_MODEL
+    system_prompt: str = SHUSHINDA
+    temperature: float = 0.7
+
+    @weave.op
+    def predict(self, question: str) -> dict:
+        agent = ShushindaAgent(
+            llm_model_name=self.llm_model_name,
+            system_prompt=self.system_prompt,
+            temperature=self.temperature,
+        )
+        return agent.predict(question=question)
 
 with open("examples.json", "r") as f:
     examples = json.load(f)
 
 MODELS = [
     "gpt-4o-mini",
-    "gpt-4o",
-    "gpt-4-turbo",
+    "gpt-4.1",
+    "gpt-5-mini",
 ]
 
 TEMPERATURES = [0.2, 0.7, 1.2]
@@ -348,7 +370,7 @@ def do_quick_eval():
         dataset=subset,
         scorers=build_scorers(),
     )
-    asyncio.run(evaluation.evaluate(ShushindaAgent(llm_model_name=MODELS[0])))
+    asyncio.run(evaluation.evaluate(WeaveShushinda(llm_model_name=MODELS[0])))
 
 
 def do_full_eval():
@@ -361,7 +383,7 @@ def do_full_eval():
         dataset=examples,
         scorers=build_scorers(),
     )
-    asyncio.run(evaluation.evaluate(ShushindaAgent(llm_model_name=MODELS[0])))
+    asyncio.run(evaluation.evaluate(WeaveShushinda(llm_model_name=MODELS[0])))
 
 
 def do_model_comparison():
@@ -377,7 +399,7 @@ def do_model_comparison():
             dataset=examples,
             scorers=scorers,
         )
-        asyncio.run(evaluation.evaluate(ShushindaAgent(llm_model_name=model_name)))
+        asyncio.run(evaluation.evaluate(WeaveShushinda(llm_model_name=model_name)))
 
 
 def do_prompt_comparison():
@@ -398,7 +420,7 @@ def do_prompt_comparison():
             scorers=scorers,
         )
         asyncio.run(evaluation.evaluate(
-            ShushindaAgent(llm_model_name="gpt-4o-mini", system_prompt=prompt)
+            WeaveShushinda(llm_model_name="gpt-4o-mini", system_prompt=prompt)
         ))
 
 
@@ -416,7 +438,7 @@ def do_temperature_comparison():
             scorers=scorers,
         )
         asyncio.run(evaluation.evaluate(
-            ShushindaAgent(llm_model_name="gpt-4o-mini", temperature=temp)
+            WeaveShushinda(llm_model_name="gpt-4o-mini", temperature=temp)
         ))
 
 
@@ -446,7 +468,7 @@ if __name__ == "__main__":
         help=(
             "quick   — 3 examples, default model (good for iteration)\n"
             "full    — all examples, default model\n"
-            "models  — all examples, gpt-4o-mini / gpt-4o / gpt-4-turbo\n"
+            "models  — all examples, gpt-4o-mini / gpt-4.1 / gpt-5-mini\n"
             "prompts — all examples, standard / formal / chaotic prompt variants\n"
             "temps   — all examples, temperature 0.2 / 0.7 / 1.2"
         ),

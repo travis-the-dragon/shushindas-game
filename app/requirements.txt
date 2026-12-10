@@ -1,13 +1,22 @@
+# Web app
 Flask
 Jinja2
-pytest
 pyyaml
-google-cloud-aiplatform
 PyPDF2
-setuptools
-wheel
+Pillow
 openai
 chromadb
+
+# Tracing: OpenTelemetry -> Weave (OTLP/HTTP protobuf)
+opentelemetry-api
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+
+# Evaluations only (shushinda_judge.py) -- the app itself does not import weave
 weave
-litellm
-Pillow
+
+# Optional: BigQuery vector store / Vertex AI embeddings (imported lazily)
+google-cloud-aiplatform
+google-cloud-bigquery
+
+pytest

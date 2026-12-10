@@ -9,28 +9,20 @@ Shushinda Hushwhisper, born into a long line of unremarkable wizards, held no ex
 Under the guise of exasperated sighs and mutterings of incompetence, a mischievous grin would frequently tug at her lips. A flick of her wand could send an entire shelf of grimoires waltzing across the room, or transform a stern treatise on the 'Dangers of Spontaneous Polymorphism' into a flock of startled pigeons. The whispers of her name down the hushed corridors of Unseen University were both a warning and a promise – Shushinda Hushwhisper was in the vicinity, and misplaced manuscripts were sure to follow.
 
 # Instrumentation
-This application is instrumented with [Weave](https://weave-docs.wandb.ai/). When running, interactions with Shushinda are traced using the `@weave.op` decorator for example the `LanguageModel.predict` function:
+The app is traced with [OpenTelemetry](https://opentelemetry.io/) and exports spans straight to Weave's agents endpoint (`https://trace.wandb.ai/agents/otel/v1/traces`); the app itself does not use the Weave SDK. Spans follow the [OTel GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md), so each question renders as a turn in Weave's **Agents** view:
 
 ```
-    @weave.op
-    def predict(self, question: str, context: str = None):
-        """Predict the response based on the input question and context.
-
-        Args:
-            question (str): The input question.
-            context (str, optional): Additional context for the model.
-
-        Returns:
-            dict: Response containing the model's output and call ID.
-        """
+invoke_agent Shushinda            # one turn; gen_ai.conversation.id = the chat session
+├── chat gpt-4o-mini              # LLM call: input/output messages, tokens, finish reason
+├── execute_tool search_library   # tool call: arguments and result
+│   ├── embeddings text-embedding-3-small
+│   └── chroma.query              # retrieved chunks + distances
+└── chat gpt-4o-mini              # final answer
 ```
 
-Which is traced in the Weights & Biases UI:
+See `app/tracing.py` for setup. Set `WEAVE_PROJECT` to change the project (default `shushindas-game`) and `WEAVE_OTEL_ENDPOINT` for a dedicated deployment. Clearing the chat history starts a new conversation.
 
-<kbd> ![W and B UI](./images/predict_trace.png) </kbd>
-
-
-Feedback is captured and logged to the relevant trace:
+Feedback (thumbs up/down) is recorded as a `user_feedback` span in the same trace as the answer it rates. *(The screenshots below are from the earlier Weave SDK version.)*
 
 <kbd> ![feedback](./images/feedback.png) </kbd>
 
@@ -40,7 +32,7 @@ Different LLMs can be used by changing the dropdown and the model versions (and 
 <kbd> ![models](./images/models.png) </kbd>
 
 
-Finally, evaluations can be performed to detail and track how well Shushinda's responses adhere to her personality. This is a rather complex evaluation to show the versatility of custom scorers. 
+Evaluations (`shushinda_judge.py`) still use the Weave SDK, since `weave.Evaluation`, scorers and datasets have no OTEL equivalent. They can be performed to detail and track how well Shushinda's responses adhere to her personality. This is a rather complex evaluation to show the versatility of custom scorers. 
 
 <kbd> ![comparing evaluations](./images/compare_evals.png) </kbd>
 
@@ -136,7 +128,7 @@ To run evaluations:
 cd app
 uv run python shushinda_judge.py -a quick    # 3 examples, fast iteration
 uv run python shushinda_judge.py -a full     # full dataset, default model (gpt-4o-mini)
-uv run python shushinda_judge.py -a models   # full dataset, gpt-4o-mini / gpt-4o / gpt-4-turbo
+uv run python shushinda_judge.py -a models   # full dataset, gpt-4o-mini / gpt-4.1 / gpt-5-mini
 uv run python shushinda_judge.py -a prompts  # full dataset, standard / formal / chaotic prompt variants
 uv run python shushinda_judge.py -a temps    # full dataset, temperature 0.2 / 0.7 / 1.2
 ```

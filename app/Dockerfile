@@ -1,8 +1,8 @@
-FROM python:3.9
+FROM python:3.12-slim
 WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir gunicorn -r requirements.txt
 COPY . .
-RUN pip install gunicorn
-RUN pip install -r requirements.txt
-RUN python -m spacy download en_core_web_md
 ENV PORT=8080
-CMD exec gunicorn --bind :$PORT --workers 1 --threads 8 main:app
+# Needs OPENAI_API_KEY, WANDB_API_KEY and WANDB_ENTITY at runtime.
+CMD exec gunicorn --bind :$PORT --workers 1 --threads 8 app:app

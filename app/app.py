@@ -1,17 +1,21 @@
 import base64
 import datetime
 import io
-import random
-from flask import Flask, jsonify, render_template, request, session
 import os
+import random
+import uuid
+
+from flask import Flask, jsonify, render_template, request, session
+from opentelemetry import trace
 from PIL import Image as PILImage
+
+from tracing import get_tracer, setup_tracing, span_context_from_ref
 from utils import *
 
 app = Flask(__name__)
-app.secret_key = 'So long and thanks for all the fish!'
+app.secret_key = os.getenv("FLASK_SECRET_KEY", 'So long and thanks for all the fish!')
 
-WEAVE_PROJECT = "shushindas-game"
-weave_client = weave.init(WEAVE_PROJECT)
+setup_tracing()
 
 VECTOR_DB = "chroma"  # Switch to "bigquery" to use BigQuery instead
 LLM = "openai"  # Set language model to OpenAI
@@ -22,9 +26,10 @@ history = []
 def feedback():
     """Endpoint to receive feedback for a specific call.
 
-    This function handles feedback submitted by users for a specific call ID. 
-    It adds the feedback as a reaction, a note, and stores user info associated 
-    with the feedback in Weave.
+    The call ID is the "<trace_id>:<span_id>" of the agent span that produced
+    the answer. Feedback is recorded as a `user_feedback` span in the same
+    trace (parented to, and linked with, that agent span) and tagged with the
+    conversation id, so it shows up next to the answer it rates.
 
     Returns:
         dict: An empty JSON response.
@@ -34,10 +39,19 @@ def feedback():
     feedback = data.get("feedback")
     print(f"{call_id}: {feedback}")
 
-    call = weave_client.get_call(call_id)
-    call.feedback.add_reaction(feedback)
-    call.feedback.add_note("this is a note")
-    call.feedback.add("UserInfo", {"name": "clyde", "user_id": "42231"})
+    agent_ctx = span_context_from_ref(call_id or "")
+    parent = trace.set_span_in_context(trace.NonRecordingSpan(agent_ctx)) if agent_ctx else None
+    links = [trace.Link(agent_ctx)] if agent_ctx else None
+    with get_tracer().start_as_current_span("user_feedback", context=parent, links=links) as span:
+        span.set_attributes({
+            "feedback.reaction": feedback or "",
+            "feedback.call_id": call_id or "",
+            "feedback.note": "this is a note",
+            "enduser.id": "42231",
+            "enduser.name": "clyde",
+        })
+        if session.get("conversation_id"):
+            span.set_attribute("gen_ai.conversation.id", session["conversation_id"])
 
     return jsonify({})
 
@@ -53,6 +67,7 @@ def clear_hist():
     print('clear!')
     history = []
     session['history'] = history
+    session['conversation_id'] = str(uuid.uuid4())  # new chat, new Weave conversation
     return jsonify(history=session.get('history', []))
 
 @app.route("/ask", methods=['POST'])
@@ -81,15 +96,25 @@ def ask():
         except Exception as e:
             print(f"Error decoding pasted image: {e}")
 
-    agent = ShushindaAgent(llm_model_name=model)
+    agent = ShushindaAgent(llm_model_name=model or DEFAULT_MODEL)
     history = session.get('history', [])
+    conversation_id = session.setdefault('conversation_id', str(uuid.uuid4()))
+    answer = None
 
     if question is not None:
-        with weave.attributes({'sample_question_num': sample_question_num, "env": "prod", "has_image": pil_image is not None}):
-            response = agent.predict(question=question, image=pil_image)
-            answer = response["response"]
-            call_id = response["call_id"]
-            tool_steps = response.get("tool_steps", [])
+        response = agent.predict(
+            question=question,
+            image=pil_image,
+            conversation_id=conversation_id,
+            attributes={
+                "sample_question_num": str(sample_question_num) if sample_question_num is not None else None,
+                "env": os.getenv("APP_ENV", "prod"),
+                "has_image": pil_image is not None,
+            },
+        )
+        answer = response["response"]
+        call_id = response["call_id"]
+        tool_steps = response.get("tool_steps", [])
         if answer is not None:
             history.extend(add_to_history(question, answer, call_id, tool_steps=tool_steps, has_image=pil_image is not None))
             answer = random.choice(GREETINGS)
@@ -215,11 +240,8 @@ def add_to_history(question, response, call_id, tool_steps=None, has_image=False
 
 if __name__ == '__main__':
     # Environment variable checks
-    if os.getenv("PROJECT") is None:
-        print("PROJECT not set!")
-    if os.getenv("REGION") is None:
-        print("REGION not set!")
-    if os.getenv("OPENAI_API_KEY") is None:
-        print("OPENAI_API_KEY not set!")
+    for var in ("OPENAI_API_KEY", "WANDB_API_KEY", "WANDB_ENTITY"):
+        if os.getenv(var) is None:
+            print(f"{var} not set!")
 
     app.run( host='0.0.0.0', port=int(os.environ.get('PORT', 8080)))

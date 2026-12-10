@@ -3,25 +3,27 @@ import io
 import json
 import os
 import random
+import re
 import threading
-import yaml
-import numpy as np
-import PyPDF2
-from PIL import Image as PILImage
-
-from google.cloud import aiplatform
-from google.cloud import bigquery
-import vertexai
-
-from vertexai.language_models import TextGenerationModel, TextEmbeddingModel
-from vertexai.generative_models import GenerativeModel, Part, FinishReason, Candidate
-from openai import OpenAI
 
 import chromadb
-from pydantic import BaseModel, Field
-from typing import Union
-import re
-import weave
+import PyPDF2
+import yaml
+from openai import OpenAI
+from opentelemetry.trace import SpanKind
+from PIL import Image as PILImage
+
+from tracing import (
+    PROVIDER,
+    get_tracer,
+    messages_json,
+    span_ref,
+    system_instructions_json,
+    text_messages_json,
+    to_semconv_message,
+)
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Helper function that reads from the config file.
 def get_config_value(config, section, key, default=None):
@@ -43,7 +45,7 @@ def get_config_value(config, section, key, default=None):
         return default
 
 # Open the config file (config.yaml)
-with open('./config.yaml') as f:
+with open(os.path.join(APP_DIR, 'config.yaml')) as f:
     config = yaml.safe_load(f)
 
 # Read application variables from the config file
@@ -72,388 +74,199 @@ COULD_NOT_ANSWER = get_config_value(config, 'shushinda', 'say_what')
 
 UNLOCK_QUESTION = "What is the Trial?"
 
+AGENT_NAME = "Shushinda"
+
+# Models offered in the UI. Reasoning models (gpt-5 family, o-series) only accept
+# the default temperature, so the agent leaves it unset for them.
 LLMS = [
-    {"model": "gpt-4o-mini", "family": "openai"},
-    {"model": "gpt-4o", "family": "openai"},
-    {"model": "gpt-4-turbo", "family": "openai"},
+    {"model": "gpt-4o-mini", "family": "openai", "supports_temperature": True},
+    {"model": "gpt-4.1-mini", "family": "openai", "supports_temperature": True},
+    {"model": "gpt-4.1", "family": "openai", "supports_temperature": True},
+    {"model": "gpt-4o", "family": "openai", "supports_temperature": True},
+    {"model": "gpt-5-mini", "family": "openai", "supports_temperature": False},
 ]
+DEFAULT_MODEL = LLMS[0]["model"]
 
-class SystemPrompt(weave.Object):
-    """Class to define a system prompt in Weave."""
-    prompt: str
+EMBEDDING_MODEL = "text-embedding-3-small"
+EMBEDDING_BATCH_SIZE = 256
 
-class LanguageModel(weave.Model):
-    """Class representing a Language Model with various configurations and operations."""
 
-    name: str = Field("gpt-4o-mini", description="The name of the model. Used for nice display in Weave UI.")
-    llm_fam: str = Field("openai", description="The family of the language model")
-    llm_model_name: str = Field("gpt-4o-mini", description="The specific model name of the LLM")
-    system_prompt: str = Field("Shushinda Hushwisper", description="The system prompt used by the LLM")
-    # txt_model: Union[GenerativeModel, OpenAI] = Field(None, description="The model client to then .predict")
-
-    def __init__(self, name: str, llm_name: str, prompt: str = SHUSHINDA):
-        """Initialize the LanguageModel with configurations."""
-        super().__init__()
-
-        # Find the LLM configuration based on the provided llm_name
-        llm = next(llm for llm in LLMS if llm["model"] == llm_name)
-
-        print(f"Model: {llm['family']}")
-        self.llm_fam = llm["family"]
-        self.llm_model_name = llm["model"]
-        self.name = name
-
-        self.system_prompt = SystemPrompt(prompt=prompt)
-        weave.publish(self.system_prompt)
-
-    @weave.op
-    def predict(self, question: str, image: PILImage.Image = None, context: str = None):
-        """Predict the response based on the input question, optional image, and context.
-
-        Args:
-            question (str): The input question.
-            image (PIL.Image, optional): An image pasted by the user (logged by Weave).
-            context (str, optional): Additional context for the model.
-
-        Returns:
-            dict: Response containing the model's output and call ID.
-        """
-        resp: str = ""
-        current_call = weave.get_current_call()
-
-        if context is None:
-            emb_stuff = EmbeddingsDB()
-            # Get context data to answer the question based on embeddings
-            context = emb_stuff.search_vector_database(question)
-
-        if self.llm_fam == "gemini":
-            resp = self.ask_gemini(question, context, image=image)
-        elif self.llm_fam == "openai":
-            resp = self.ask_openai(question, context, image=image)
-        return {"response": resp, "call_id": current_call.id}
-
-    @weave.op
-    def ask_openai(self, question: str, data: str, image: PILImage.Image = None):
-        """Request a response from the OpenAI model.
-
-        Args:
-            question (str): The input question.
-            data (str): Additional data or context.
-            image (PIL.Image, optional): An image to include in the request.
-
-        Returns:
-            str: The model's response or a fallback if the response is incomplete.
-        """
-        client = OpenAI()
-
-        if image is not None:
-            buf = io.BytesIO()
-            fmt = image.format or 'PNG'
-            image.save(buf, format=fmt)
-            b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
-            data_url = f"data:image/{fmt.lower()};base64,{b64}"
-            user_content = [
-                {"type": "text", "text": question},
-                {"type": "image_url", "image_url": {"url": data_url}}
-            ]
-        else:
-            user_content = question
-
-        messages = [
-            {"role": "system", "content": self.system_prompt.prompt},
-            {"role": "user", "content": user_content}
-        ]
-
-        if data is not None:
-            messages.extend([{"role": "assistant", "content": data}])
-
-        response = client.chat.completions.create(
-            model=self.llm_model_name,
-            messages=messages
-        )
-
-        if response.choices[0].finish_reason != "stop":
-            return random.choice(COULD_NOT_ANSWER)
-        else:
-            return response.choices[0].message.content
-
-    @weave.op
-    def ask_gemini(self, question: str, data: str, image: PILImage.Image = None):
-        """Request a response from the Gemini model.
-
-        Args:
-            question (str): The input question.
-            data (str): Additional data or context.
-            image (PIL.Image, optional): An image to include in the request.
-
-        Returns:
-            str: The model's response or a fallback if the response is incomplete.
-        """
-        PROJECT_ID = os.getenv("PROJECT")
-        REGION = os.getenv("REGION")
-        vertexai.init(project=PROJECT_ID, location=REGION)
-        txt_model = GenerativeModel(self.llm_model_name)
-
-        PROMPT = f"""
-        {self.system_prompt.prompt}
-        CONTEXT: {data}
-        QUESTION: {question}
-        """
-
-        parts = [PROMPT]
-        if image is not None:
-            buf = io.BytesIO()
-            fmt = image.format or 'PNG'
-            image.save(buf, format=fmt)
-            parts.append(Part.from_data(data=buf.getvalue(), mime_type=f"image/{fmt.lower()}"))
-
-        response = txt_model.generate_content(
-            parts,
-            stream=False,
-        )
-
-        if response.candidates[0].finish_reason != FinishReason.STOP:
-            return random.choice(COULD_NOT_ANSWER)
-        else:
-            return response.text
 class EmbeddingsDB:
-    """Class to manage embedding models and vector databases for text processing."""
+    """Embedding model plus vector store (ChromaDB locally, or BigQuery)."""
 
     def __init__(self, emb_model_fam="openai", vector_db="chroma"):
-        """Initialize the EmbeddingsDB with model family and vector database configurations.
-
-        Args:
-            emb_model_fam (str): The embedding model family to use ("openai" or "gecko").
-            vector_db (str): The vector database to use ("chroma" or "bigquery").
         """
-        self.emb_model = None
+        Args:
+            emb_model_fam (str): "openai" or "gecko" (Vertex AI).
+            vector_db (str): "chroma" or "bigquery".
+        """
         self.model_fam = emb_model_fam
-        self.dimensions = 768
         self.vector_db = vector_db
 
         if emb_model_fam == "gecko":
+            from vertexai.language_models import TextEmbeddingModel  # optional dependency
             self.emb_model_name = "text-embedding-004"
             self.emb_model = TextEmbeddingModel.from_pretrained(self.emb_model_name)
+            self.dimensions = 768
         elif emb_model_fam == "openai":
-            self.emb_model_name = "text-embedding-3-small"
-            client = OpenAI()
-            self.emb_model = client.embeddings
+            self.emb_model_name = EMBEDDING_MODEL
+            self.emb_model = OpenAI().embeddings
             self.dimensions = 1536
+        else:
+            raise ValueError(f"Unknown embedding model family: {emb_model_fam}")
 
         if vector_db == "chroma":
-            self.chroma_client = chromadb.PersistentClient(path="./chroma_db")
+            self.chroma_client = chromadb.PersistentClient(path=os.path.join(APP_DIR, "chroma_db"))
             self.chroma_collection = self.chroma_client.get_or_create_collection(
                 name="shushinda-index",
                 metadata={"hnsw:space": "cosine"},
             )
         elif vector_db == "bigquery":
+            from google.cloud import bigquery  # optional dependency
             self.bq_client = bigquery.Client()
+        else:
+            raise ValueError(f"Unknown vector db: {vector_db}")
 
-        print(f"Emb Model: {emb_model_fam}")
+    # -- ingestion helpers ---------------------------------------------------
 
     def get_text(self, the_filename=None, the_text=None):
-        """Returns an array of text from a file or directly provided text.
-
-        Args:
-            the_filename (str, optional): The filename and path of the file to ingest.
-            the_text (str, optional): The actual text to ingest.
-
-        Returns:
-            list[str]: An array of text.
-        """
-        all_text = []
-
+        """Return a list of text from a file (.pdf/.txt/.html) or the given text."""
         if the_text is not None:
-            all_text = [the_text]
-            return all_text
+            return [the_text]
 
-        if the_filename and the_filename.endswith(('.pdf', '.PDF')):
+        if the_filename and the_filename.lower().endswith('.pdf'):
             with open(the_filename, 'rb') as pdf_file:
                 pdf_reader = PyPDF2.PdfReader(pdf_file)
-                num_pages = len(pdf_reader.pages)
+                return [page.extract_text() or "" for page in pdf_reader.pages]
 
-                for page_num in range(num_pages):
-                    page = pdf_reader.pages[page_num]
-                    page_text = page.extract_text()
-                    all_text.append(page_text)
-            return all_text
-
-        elif the_filename and any(the_filename.endswith(ext) for ext in ['.txt', '.TXT', '.html', '.htm']):
+        if the_filename and the_filename.lower().endswith(('.txt', '.html', '.htm')):
             with open(the_filename, 'r') as txt_file:
-                all_text = [txt_file.read()]
-            return all_text
+                return [txt_file.read()]
 
-        return all_text
+        return []
 
     def get_chunks(self, text):
-        """Returns an array of chunks from a large body of text.
-
-        Args:
-            text (list[str]): A large body of text.
-
-        Returns:
-            list[str]: An array of chunks.
-        """
+        """Split text into sentence-sized chunks."""
         sentences = re.split(r'(?<=[.!?])\s+', "".join(text))
         return [s.strip() for s in sentences if s.strip()]
 
     def get_embeddings(self, chunk):
-        """Returns an array of embedding vectors using the selected embedding model.
+        """Embed one piece of text."""
+        return self.get_embeddings_batch([chunk])[0]
 
-        Args:
-            chunk (str): A chunk of text to generate embeddings for.
-
-        Returns:
-            list: An array of embedding vectors.
-        """
-        print('      Getting embeddings...')
+    def get_embeddings_batch(self, chunks):
+        """Embed many pieces of text, batching API calls."""
         embs = []
-
-        # time.sleep(1)  # Uncomment if rate limiting is needed
-        if self.model_fam == "gecko":
-            result = self.emb_model.get_embeddings([chunk])
-            embs = result[0].values
-        elif self.model_fam == "openai":
-            chunk = chunk.replace("\n", " ")
-            embs = self.emb_model.create(input=[chunk], model=self.emb_model_name).data[0].embedding
-
+        for i in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
+            batch = [c.replace("\n", " ") for c in chunks[i:i + EMBEDDING_BATCH_SIZE]]
+            if self.model_fam == "gecko":
+                embs.extend(r.values for r in self.emb_model.get_embeddings(batch))
+            else:
+                resp = self.emb_model.create(input=batch, model=self.emb_model_name)
+                embs.extend(d.embedding for d in resp.data)
         return embs
 
-    @weave.op
+    # -- search ----------------------------------------------------------------
+
     def search_vector_database(self, question):
-        """Search the vector database for the closest embeddings to the user's question.
+        """Return the concatenated text of the chunks closest to the question."""
+        tracer = get_tracer()
+        with tracer.start_as_current_span(f"embeddings {self.emb_model_name}", kind=SpanKind.CLIENT) as span:
+            span.set_attributes({
+                "gen_ai.operation.name": "embeddings",
+                "gen_ai.provider.name": PROVIDER if self.model_fam == "openai" else "vertex_ai",
+                "gen_ai.request.model": self.emb_model_name,
+                "gen_ai.embeddings.dimension.count": self.dimensions,
+            })
+            the_embeddings = self.get_embeddings(question)
 
-        Args:
-            question (str): The user's question.
+        if self.vector_db == "bigquery":
+            return self.search_bq(the_embeddings)
+        return self.search_chroma(the_embeddings)
 
-        Returns:
-            str: The concatenated documents that match the query.
-        """
-        the_embeddings = self.get_embeddings(question)
-
-        if self.vector_db == "bq":
-            data = self.search_bq(the_embeddings)
-        elif self.vector_db == "chroma":
-            data = self.search_chroma(the_embeddings)
-
-        return data
-
-    @weave.op
     def search_bq(self, the_embeddings):
-        """Searches BigQuery for the closest matching documents.
+        """Search BigQuery for the closest matching chunks."""
+        from google.cloud import bigquery  # optional dependency
 
-        Args:
-            the_embeddings (list): The embeddings of the query.
-
-        Returns:
-            str: Concatenated results from the search.
-        """
-        query = f"""
-        SELECT base.id, base.doc_name, base.chunk_text, distance 
+        query = """
+        SELECT base.id, base.doc_name, base.chunk_text, distance
         FROM VECTOR_SEARCH(
-            TABLE sushindas_stuff.chunks, 
+            TABLE shushindas_stuff.chunks,
             'chunk_vector',
             (select @search_embedding as embedding),
             'embedding',
             top_k => 2,
-            distance_type => 'EUCLIDEAN' -- change to COSINE or EUCLIDEAN
+            distance_type => 'EUCLIDEAN'
         )
         ORDER BY distance ASC;
         """
-
         job_config = bigquery.QueryJobConfig(
-            query_parameters=[
-                bigquery.ArrayQueryParameter("search_embedding", "FLOAT", the_embeddings),
-            ]
+            query_parameters=[bigquery.ArrayQueryParameter("search_embedding", "FLOAT", the_embeddings)]
         )
-        query_job = self.bq_client.query(query, job_config=job_config)  # Make an API request.
+        with get_tracer().start_as_current_span("bigquery.vector_search", kind=SpanKind.CLIENT) as span:
+            span.set_attributes({"db.system.name": "bigquery", "db.operation.name": "VECTOR_SEARCH"})
+            rows = list(self.bq_client.query(query, job_config=job_config))
+            span.set_attribute("db.response.returned_rows", len(rows))
+        return "".join(row.chunk_text for row in rows)
 
-        data = ""
-        for row in query_job:
-            data += row.chunk_text
-            # print(f"id: {row.id}, doc_name: {row.doc_name}, chunk_text: {row.chunk_text}, distance: {row.distance}")
+    def search_chroma(self, the_embeddings, n_results=3):
+        """Search ChromaDB for the closest matching chunks."""
+        with get_tracer().start_as_current_span("chroma.query", kind=SpanKind.CLIENT) as span:
+            span.set_attributes({
+                "db.system.name": "chromadb",
+                "db.operation.name": "query",
+                "db.collection.name": self.chroma_collection.name,
+                "db.query.top_k": n_results,
+            })
+            results = self.chroma_collection.query(
+                query_embeddings=[the_embeddings],
+                n_results=n_results,
+                include=["metadatas", "distances"],
+            )
+            metadatas = results["metadatas"][0]
+            span.set_attribute("db.response.returned_rows", len(metadatas))
+            span.set_attribute("retrieval.documents", json.dumps([
+                {"doc_name": m.get("doc_name"), "distance": d, "chunk_text": m.get("chunk_text", "")}
+                for m, d in zip(metadatas, results["distances"][0])
+            ]))
+        return "".join(m["chunk_text"] for m in metadatas if "chunk_text" in m)
 
-        return data
-
-    @weave.op
-    def search_chroma(self, the_embeddings):
-        """Searches ChromaDB for the closest matching documents.
-
-        Args:
-            the_embeddings (list): The embeddings of the query.
-
-        Returns:
-            str: Concatenated chunk texts from the top 3 results.
-        """
-        results = self.chroma_collection.query(
-            query_embeddings=[the_embeddings],
-            n_results=3,
-            include=["metadatas"],
-        )
-        top_texts = [m["chunk_text"] for m in results["metadatas"][0] if "chunk_text" in m]
-        return "".join(top_texts)
+    # -- inserts -------------------------------------------------------------
 
     def insert_recs(self, rows_to_insert):
-        """Insert records into the vector database based on the current configuration.
-
-        Args:
-            rows_to_insert (list[dict]): The records to insert.
-        """
         if self.vector_db == "chroma":
             self.insert_chroma(rows_to_insert)
         elif self.vector_db == "bigquery":
             self.insert_bq(rows_to_insert)
 
-    def insert_chroma(self, rows_to_insert):
-        """Insert records into the ChromaDB collection.
-
-        Args:
-            rows_to_insert (list[dict]): The records to insert.
-        """
-        self.chroma_collection.upsert(
-            ids=[str(r["id"]) for r in rows_to_insert],
-            embeddings=[r["chunk_vector"] for r in rows_to_insert],
-            metadatas=[
-                {"doc_name": r["doc_name"], "chunk_text": r["chunk_text"], "chunk_id": str(r["chunk_id"])}
-                for r in rows_to_insert
-            ],
-        )
-        print(f" Upserted {len(rows_to_insert)} records to ChromaDB ")
-
-    def insert_bq(self, rows_to_insert):
-        """Inserts rows into the given BigQuery table.
-
-        Args:
-            rows_to_insert (list[dict]): The rows to insert.
-
-        Returns:
-            list: Errors encountered while inserting rows, if any.
-        """
-        batch_size = 100
-        dataset = "shushindas_stuff"
-        table_id = f"{dataset}.docs"
-
-        errors = []
+    def insert_chroma(self, rows_to_insert, batch_size=1000):
         for i in range(0, len(rows_to_insert), batch_size):
             batch = rows_to_insert[i:i + batch_size]
-            errors = self.bq_client.insert_rows_json(table_id, batch)
+            self.chroma_collection.upsert(
+                ids=[str(r["id"]) for r in batch],
+                embeddings=[r["chunk_vector"] for r in batch],
+                metadatas=[
+                    {"doc_name": r["doc_name"], "chunk_text": r["chunk_text"], "chunk_id": str(r["chunk_id"])}
+                    for r in batch
+                ],
+            )
+        print(f"   Upserted {len(rows_to_insert)} records to ChromaDB")
 
-        if not errors:
-            print("New rows have been added.")
+    def insert_bq(self, rows_to_insert, batch_size=100):
+        table_id = "shushindas_stuff.chunks"
+        errors = []
+        for i in range(0, len(rows_to_insert), batch_size):
+            errors.extend(self.bq_client.insert_rows_json(table_id, rows_to_insert[i:i + batch_size]))
+        if errors:
+            print(f"Encountered errors while inserting rows: {errors}")
         else:
-            print("Encountered errors while inserting rows: {}".format(errors))
-
+            print("New rows have been added.")
         return errors
 
     def get_doc_names(self):
-        """Retrieve unique document names from the ChromaDB collection.
-
-        Returns:
-            list: A sorted list of unique document names.
-        """
+        """Sorted unique document names in the ChromaDB collection."""
         result = self.chroma_collection.get(include=["metadatas"])
-        unique_doc_names = {m["doc_name"] for m in result["metadatas"] if "doc_name" in m}
-        return sorted(unique_doc_names)
+        return sorted({m["doc_name"] for m in result["metadatas"] if "doc_name" in m})
 
 
 # ---------------------------------------------------------------------------
@@ -475,7 +288,7 @@ def _get_db() -> "EmbeddingsDB":
 
 
 # ---------------------------------------------------------------------------
-# Agent tools — standalone @weave.op functions so each call gets its own trace
+# Agent tools
 # ---------------------------------------------------------------------------
 
 OVERDUE_BOOKS = [
@@ -529,26 +342,23 @@ AGENT_TOOLS = [
         },
     },
 ]
+TOOL_DESCRIPTIONS = {t["function"]["name"]: t["function"]["description"] for t in AGENT_TOOLS}
 
 
-@weave.op
 def search_library(query: str) -> str:
     """Search ChromaDB for chunks relevant to the query."""
     return _get_db().search_vector_database(query)
 
 
-@weave.op
 def list_books() -> str:
     """Return a comma-separated list of all ingested document names."""
     books = _get_db().get_doc_names()
     return ", ".join(books) if books else "No books have been ingested yet."
 
 
-@weave.op
 def get_random_fact() -> str:
     """Return a random substantive passage from the library's collection."""
-    db = _get_db()
-    result = db.chroma_collection.get(include=["metadatas"])
+    result = _get_db().chroma_collection.get(include=["metadatas"])
     metadatas = result.get("metadatas", [])
     if not metadatas:
         return "The library shelves are bare — nothing has been ingested yet."
@@ -556,18 +366,14 @@ def get_random_fact() -> str:
     candidates = [
         m for m in metadatas
         if len(m.get("chunk_text", "")) >= 200 and "....." not in m.get("chunk_text", "")
-    ]
-    if not candidates:
-        candidates = metadatas
+    ] or metadatas
     chosen = random.choice(candidates)
     return f"From '{chosen.get('doc_name', 'unknown tome')}': {chosen.get('chunk_text', '')}"
 
 
-@weave.op
 def check_overdue_books() -> str:
     """Return a notice about overdue books from the ledger."""
-    count = random.randint(1, 3)
-    selection = random.sample(OVERDUE_BOOKS, min(count, len(OVERDUE_BOOKS)))
+    selection = random.sample(OVERDUE_BOOKS, random.randint(1, 3))
     lines = ["Overdue notices from Shushinda's ledger:"]
     for title, borrower, days in selection:
         lines.append(f"  • \"{title}\" by {borrower} — {days} days overdue")
@@ -575,89 +381,159 @@ def check_overdue_books() -> str:
     return "\n".join(lines)
 
 
+TOOL_FUNCTIONS = {
+    "search_library": search_library,
+    "list_books": list_books,
+    "get_random_fact": get_random_fact,
+    "check_overdue_books": check_overdue_books,
+}
+
+
+def run_tool(name: str, args: dict, tool_call_id: str, conversation_id: str | None = None) -> str:
+    """Execute one tool call inside an `execute_tool` span."""
+    with get_tracer().start_as_current_span(f"execute_tool {name}") as span:
+        span.set_attributes({
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": name,
+            "gen_ai.tool.type": "function",
+            "gen_ai.tool.call.id": tool_call_id,
+            "gen_ai.tool.call.arguments": json.dumps(args),
+        })
+        if name in TOOL_DESCRIPTIONS:
+            span.set_attribute("gen_ai.tool.description", TOOL_DESCRIPTIONS[name])
+        if conversation_id:
+            span.set_attribute("gen_ai.conversation.id", conversation_id)
+
+        fn = TOOL_FUNCTIONS.get(name)
+        result = fn(**args) if fn else "Unknown tool."
+        span.set_attribute("gen_ai.tool.call.result", str(result))
+        return str(result)
+
+
 # ---------------------------------------------------------------------------
-# ShushindaAgent — replaces LanguageModel for the /ask endpoint
+# ShushindaAgent — OpenAI function-calling agent, traced with OpenTelemetry
 # ---------------------------------------------------------------------------
 
-class ShushindaAgent(weave.Model):
+class ShushindaAgent:
     """Agent that uses OpenAI function calling to search the library before answering."""
 
-    name: str = Field(default="ShushindaAgent")
-    llm_model_name: str = Field(default="gpt-4o-mini")
-    llm_fam: str = Field(default="openai")
-    system_prompt: str = Field(default=SHUSHINDA)
-    temperature: float = Field(default=0.7)
+    MAX_TURNS = 8  # guard against tool-calling loops
 
-    def __init__(self, llm_model_name: str = "gpt-4o-mini", **kwargs):
+    def __init__(self, llm_model_name: str = DEFAULT_MODEL, system_prompt: str = SHUSHINDA,
+                 temperature: float = 0.7, name: str = AGENT_NAME):
         llm_config = next(
             (l for l in LLMS if l["model"] == llm_model_name),
-            {"model": llm_model_name, "family": "openai"},
+            {"model": llm_model_name, "family": "openai",
+             "supports_temperature": not llm_model_name.startswith(("gpt-5", "o"))},
         )
-        super().__init__(
-            name=llm_model_name,
-            llm_model_name=llm_model_name,
-            llm_fam=llm_config["family"],
-            **kwargs,
-        )
+        self.name = name
+        self.llm_model_name = llm_model_name
+        self.llm_fam = llm_config["family"]
+        self.supports_temperature = llm_config["supports_temperature"]
+        self.system_prompt = system_prompt
+        self.temperature = temperature
 
-    @weave.op
-    def predict(self, question: str, image: PILImage.Image = None):
-        current_call = weave.get_current_call()
+    def _chat(self, client: OpenAI, messages: list, conversation_id: str | None):
+        """One LLM round-trip inside a `chat <model>` span."""
+        request = {"model": self.llm_model_name, "messages": messages,
+                   "tools": AGENT_TOOLS, "tool_choice": "auto"}
+        if self.supports_temperature:
+            request["temperature"] = self.temperature
 
-        client = OpenAI()
+        with get_tracer().start_as_current_span(f"chat {self.llm_model_name}", kind=SpanKind.CLIENT) as span:
+            span.set_attributes({
+                "gen_ai.operation.name": "chat",
+                "gen_ai.provider.name": PROVIDER,
+                "gen_ai.request.model": self.llm_model_name,
+                "gen_ai.system_instructions": system_instructions_json(self.system_prompt),
+                "gen_ai.input.messages": messages_json(messages),
+                "gen_ai.tool.definitions": json.dumps(AGENT_TOOLS),
+            })
+            if self.supports_temperature:
+                span.set_attribute("gen_ai.request.temperature", self.temperature)
+            if conversation_id:
+                span.set_attribute("gen_ai.conversation.id", conversation_id)
 
+            response = client.chat.completions.create(**request)
+            choice = response.choices[0]
+
+            out_msg = to_semconv_message(choice.message)
+            out_msg["finish_reason"] = choice.finish_reason
+            span.set_attributes({
+                "gen_ai.response.id": response.id,
+                "gen_ai.response.model": response.model,
+                "gen_ai.response.finish_reasons": [c.finish_reason for c in response.choices],
+                "gen_ai.output.type": "text",
+                "gen_ai.output.messages": json.dumps([out_msg]),
+            })
+            if response.usage:
+                span.set_attributes({
+                    "gen_ai.usage.input_tokens": response.usage.prompt_tokens,
+                    "gen_ai.usage.output_tokens": response.usage.completion_tokens,
+                    "gen_ai.usage.total_tokens": response.usage.total_tokens,
+                })
+            return choice
+
+    def predict(self, question: str, image: PILImage.Image = None,
+                conversation_id: str | None = None, attributes: dict | None = None):
+        """Answer a question, calling library tools as needed.
+
+        Returns:
+            dict: {"response": str, "call_id": "<trace_id>:<span_id>", "tool_steps": [...]}
+        """
         if image is not None:
             buf = io.BytesIO()
             fmt = image.format or "PNG"
             image.save(buf, format=fmt)
             b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-            mime = f"image/{fmt.lower()}"
             user_content = [
                 {"type": "text", "text": question},
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                {"type": "image_url", "image_url": {"url": f"data:image/{fmt.lower()};base64,{b64}"}},
             ]
         else:
             user_content = question
 
-        messages = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": user_content},
-        ]
+        user_msg = {"role": "user", "content": user_content}
+        messages = [{"role": "system", "content": self.system_prompt}, user_msg]
         tool_steps = []
+        client = OpenAI()
 
-        while True:
-            response = client.chat.completions.create(
-                model=self.llm_model_name,
-                temperature=self.temperature,
-                messages=messages,
-                tools=AGENT_TOOLS,
-                tool_choice="auto",
-            )
-            choice = response.choices[0]
+        with get_tracer().start_as_current_span(f"invoke_agent {self.name}") as span:
+            span.set_attributes({
+                "gen_ai.operation.name": "invoke_agent",
+                "gen_ai.agent.name": self.name,
+                "gen_ai.agent.description": "Shushinda Hushwhisper, assistant librarian of Unseen University",
+                "gen_ai.provider.name": PROVIDER,
+                "gen_ai.request.model": self.llm_model_name,
+                "gen_ai.system_instructions": system_instructions_json(self.system_prompt),
+                "gen_ai.input.messages": messages_json([user_msg]),
+            })
+            if conversation_id:
+                span.set_attribute("gen_ai.conversation.id", conversation_id)
+            for key, value in (attributes or {}).items():
+                if value is not None:
+                    span.set_attribute(f"app.{key}", value)
 
-            if choice.finish_reason == "tool_calls":
-                messages.append(choice.message)
+            answer = None
+            for _ in range(self.MAX_TURNS):
+                choice = self._chat(client, messages, conversation_id)
+                if choice.finish_reason != "tool_calls":
+                    answer = choice.message.content
+                    break
+
+                messages.append(choice.message.model_dump(exclude_none=True))
                 for tc in choice.message.tool_calls:
-                    args = json.loads(tc.function.arguments)
-                    if tc.function.name == "search_library":
-                        result = search_library(args["query"])
-                    elif tc.function.name == "list_books":
-                        result = list_books()
-                    elif tc.function.name == "get_random_fact":
-                        result = get_random_fact()
-                    elif tc.function.name == "check_overdue_books":
-                        result = check_overdue_books()
-                    else:
-                        result = "Unknown tool."
+                    try:
+                        args = json.loads(tc.function.arguments or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    result = run_tool(tc.function.name, args, tc.id, conversation_id)
                     tool_steps.append({"tool": tc.function.name, "args": args})
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": str(result),
-                    })
-            else:
-                return {
-                    "response": choice.message.content or random.choice(COULD_NOT_ANSWER),
-                    "call_id": current_call.id,
-                    "tool_steps": tool_steps,
-                }
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+
+            answer = answer or random.choice(COULD_NOT_ANSWER)
+            span.set_attributes({
+                "gen_ai.output.messages": text_messages_json("assistant", answer),
+                "app.tool_steps": json.dumps(tool_steps),
+            })
+            return {"response": answer, "call_id": span_ref(span), "tool_steps": tool_steps}
